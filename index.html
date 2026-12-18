@@ -2175,10 +2175,11 @@ id="restkaeufeJahrGesamt">
             <button type="button" class="menu-eintrag menu-unter" data-datenpflege="sparplan">Sparpläne</button>
             <button type="button" class="menu-eintrag menu-unter" data-datenpflege="kauf">Geplante Käufe</button>
             <button type="button" class="menu-eintrag menu-unter" data-datenpflege="jahresanfang">Jahresanfangswerte</button>
+            <button type="button" class="menu-eintrag menu-unter" id="pzeMenuButton">PZE</button>
             <button type="button" class="menu-eintrag menu-abmelden" id="abmeldenButton">Abmelden</button>
             <div class="menu-info">
                 <strong>Stock Market Viewer</strong><br>
-                Version: 3.05 (18.12.2026)<br>
+                Version: 3.06 (18.12.2026)<br>
                 <br>
                 <span id="letzteAktualisierung"></span><br>
                 (automatische Datenaktualisierung alle 5 min)
@@ -2236,6 +2237,29 @@ id="restkaeufeJahrGesamt">
       </form>
   </dialog>
 
+
+  <!-- Pflegefenster PZE (Tab "Altersvorsorge - PZE"): noch ohne Datenbank, Aenderungen gelten bis zum Neuladen. -->
+  <dialog id="pzeDialog" class="av-dialog pf-dialog">
+      <h2>PZE pflegen</h2>
+      <label for="pzeBereich">Bereich</label>
+      <select id="pzeBereich">
+          <option value="stand">Stand (Verträge und aktuelle Werte)</option>
+          <option value="zahlung">Einzahlungen und Zuschüsse (Jahre und Monate)</option>
+          <option value="prognose">Prognose</option>
+      </select>
+      <div class="pf-liste" id="pzeListe"></div>
+      <form id="pzeForm" novalidate>
+          <h3 id="pzeFormTitel"></h3>
+          <div id="pzeFelder"></div>
+          <div class="av-fehler" id="pzeFehler" role="alert"></div>
+          <div class="av-dialog-buttons">
+              <button type="button" class="av-abbrechen" id="pzeNeu">Neu / Eingabe leeren</button>
+              <button type="submit" class="av-button" id="pzeSpeichern">Speichern</button>
+              <button type="button" class="av-abbrechen" id="pzeSchliessen">Schließen</button>
+          </div>
+      </form>
+      <p style="font-size:12px;color:#64748b;margin:10px 0 0;">Hinweis: Die Daten sind noch nicht an die Datenbank angebunden. Änderungen gelten nur bis zum Neuladen der Seite.</p>
+  </dialog>
 
     <!-- Aktuelle Kurse -->
 
@@ -7763,89 +7787,426 @@ ladeFremdanlagen,
 .pze-neg { color:#dc2626; }
 </style>
 <script>
-// Tab "Altersvorsorge - PZE": hardcodierte Daten aus Berechnung.xlsx (Tabelle "PZE").
-// Summen und Steigerungen werden wie in Excel berechnet.
+// Tab "Altersvorsorge - PZE" inkl. Datenpflege.
+// Die Daten sind noch hartcodiert und folgen bereits dem spaeteren Datenbankmodell
+// (pze_stand, pze_zahlung, pze_prognose; siehe PZE_Datenbankmodell.docx).
+// Aenderungen aus dem Pflegefenster gelten nur im Speicher bis zum Neuladen der Seite.
+// Spaeter: ladePze() per API fuellen und die Funktionen in "speicherung" auf API-Aufrufe umstellen.
 (function () {
-    const PZE = {
-        standdatum: "02.12.2026",
-        perspektive: { vertrag: "AL-1650027333 (6/254706/13890)", garantiekapitalAblauf: 34025.66 },
-        chance: { vertrag: "AL-6005811074", fondsportfolio: 981.12, sicherungskapital: 606.13, garantiekapitalStand: 960 },
-        // Aktuelles Jahr: Monatswerte [Einz. Perspektive, Zuschuss Perspektive, Einz. Chance, Zuschuss Chance]; null = noch nicht erfasst
-        monate: [
-            ["Januar", null], ["Februar", null], ["März", null], ["April", null],
-            ["Mai", null], ["Juni", null], ["Juli", null], ["August", null],
-            ["September", null], ["Oktober", null], ["November", null], ["Dezember", null]
-        ],
-        jahre: [
-            [2019,  800,  160,    0,   0],
-            [2020, 3615,  600,    0,   0],
-            [2021, 4020,  600,    0,   0],
-            [2022, 4020,  600,    0,   0],
-            [2023, 4020,  800,    0,   0],
-            [2024, 4020,  800,    0,   0],
-            [2025, 4020, 1546,    0,   0],
-            [2026, 2560,  962, 1760, 660]
-        ],
-        prognose: [
-            [2026, 2560, null, 1760, null],
-            [2027, 2400, null, 1920, null],
-            [2028, 2400, null, 1920, null]
-        ]
-    };
+    const JAHR = new Date().getFullYear();
+    const ARTEN = ["Perspektive", "Chance"];
+    const MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
+                    "September", "Oktober", "November", "Dezember"];
+    const INFO = "Abgelesen in Meine Allianz";
 
+    // ----- Daten (entspricht den spaeteren Datenbanktabellen) -----
+    const PZE = {
+        stand: {
+            standdatum: "2026-12-02",
+            vertragsnummer_perspektive: "AL-1650027333 (6/254706/13890)",
+            vertragsnummer_chance: "AL-6005811074",
+            garantiekapital_ablauf: 34025.66,
+            fondsportfolio: 981.12,
+            sicherungskapital: 606.13,
+            garantiekapital_aktuell: 960
+        },
+        zahlungen: [],
+        prognose: []
+    };
+    let naechsteId = 1;
+    [
+        [2019,  800,  160,    0,   0],
+        [2020, 3615,  600,    0,   0],
+        [2021, 4020,  600,    0,   0],
+        [2022, 4020,  600,    0,   0],
+        [2023, 4020,  800,    0,   0],
+        [2024, 4020,  800,    0,   0],
+        [2025, 4020, 1546,    0,   0],
+        [2026, 2560,  962, 1760, 660]
+    ].forEach(([jahr, ep, zp, ec, zc]) => {
+        PZE.zahlungen.push({ id: naechsteId++, jahr, monat: null, art: "Perspektive", einzahlung: ep, zuschuss: zp });
+        PZE.zahlungen.push({ id: naechsteId++, jahr, monat: null, art: "Chance", einzahlung: ec, zuschuss: zc });
+    });
+    [
+        [2026, 2560, 1760], [2027, 2400, 1920], [2028, 2400, 1920]
+    ].forEach(([jahr, ep, ec]) => {
+        PZE.prognose.push({ id: naechsteId++, jahr, art: "Perspektive", einzahlung: ep, zuschuss: null });
+        PZE.prognose.push({ id: naechsteId++, jahr, art: "Chance", einzahlung: ec, zuschuss: null });
+    });
+
+    // ----- Hilfsfunktionen -----
+    const esc = t => String(t ?? "").replace(/[&<>"']/g, z => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[z]));
     const eur = v => v === null || v === undefined
         ? ""
         : v.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
     const pct = v => (v * 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " %";
-    const summe = (zeilen, i) => zeilen.reduce((s, z) => s + (Number(z[i]) || 0), 0);
+    const datumAnzeige = iso => /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso.slice(8) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4) : iso;
+    const summe = (art, feld) => PZE.zahlungen.filter(z => z.art === art).reduce((s, z) => s + (Number(z[feld]) || 0), 0);
 
-    const einzahlungP = summe(PZE.jahre, 1), zuschussP = summe(PZE.jahre, 2);
-    const einzahlungC = summe(PZE.jahre, 3), zuschussC = summe(PZE.jahre, 4);
-    const gesamtP = einzahlungP + zuschussP;
-    const gesamtC = einzahlungC + zuschussC;
-    const policenwert = PZE.chance.fondsportfolio + PZE.chance.sicherungskapital;
+    // ----- Darstellung im Tab -----
+    function zeilenHtml(zeilen) {
+        return zeilen.map(([label, wert, fett, info, vorzeichen]) => {
+            const klasse = vorzeichen === undefined ? "" : (vorzeichen > 0 ? " class=\"pze-pos\"" : vorzeichen < 0 ? " class=\"pze-neg\"" : "");
+            const icon = info ? "<span class=\"inv-hint\" tabindex=\"0\" role=\"note\" aria-label=\"" + info + "\">i<span class=\"inv-hint-text\">" + info + "</span></span>" : "";
+            return "<tr><td" + (fett ? " style=\"font-weight:700\"" : "") + ">" + label + "</td>" +
+                "<td" + klasse + " style=\"text-align:right" + (fett ? ";font-weight:700" : "") + "\">" + wert + icon + "</td></tr>";
+        }).join("");
+    }
 
-    const INFO = "Abgelesen in Meine Allianz";
-    const zeilenHtml = zeilen => zeilen.map(([label, wert, fett, info, vorzeichen]) => {
-        const klasse = vorzeichen === undefined ? "" : (vorzeichen > 0 ? " class=\"pze-pos\"" : vorzeichen < 0 ? " class=\"pze-neg\"" : "");
-        const icon = info ? "<span class=\"inv-hint\" tabindex=\"0\" role=\"note\" aria-label=\"" + info + "\">i<span class=\"inv-hint-text\">" + info + "</span></span>" : "";
-        return "<tr><td" + (fett ? " style=\"font-weight:700\"" : "") + ">" + label + "</td>" +
-        "<td" + klasse + " style=\"text-align:right" + (fett ? ";font-weight:700" : "") + "\">" + wert + icon + "</td></tr>";
-    }).join("");
+    // Summe je Jahr bzw. Monat und Art; null, wenn keine Zeile vorhanden ist.
+    function wert(filter, art, feld) {
+        const treffer = PZE.zahlungen.filter(z => z.art === art && filter(z));
+        return treffer.length ? treffer.reduce((s, z) => s + (Number(z[feld]) || 0), 0) : null;
+    }
 
-    document.getElementById("pzeStanddatum").textContent = PZE.standdatum;
-    const steigerung = v => [pct(v), true, null, v];
+    function tabelleHtml(zeilen) {
+        return zeilen.map(z => "<tr><td>" + z[0] + "</td>" +
+            z.slice(1).map(v => "<td style=\"text-align:right\">" + eur(v) + "</td>").join("") + "</tr>").join("");
+    }
 
-    document.getElementById("pzePerspektiveBody").innerHTML = zeilenHtml([
-        ["Vertragsnummer Perspektive:", PZE.perspektive.vertrag],
-        ["Garantiekapital zum Ablauf:", eur(PZE.perspektive.garantiekapitalAblauf), true, INFO],
-        ["Summe Einzahlungen:", eur(einzahlungP)],
-        ["Summe Zuschüsse:", eur(zuschussP)],
-        ["Gesamtsumme:", eur(gesamtP), true],
-        ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(PZE.perspektive.garantiekapitalAblauf / gesamtP - 1)],
-        ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(PZE.perspektive.garantiekapitalAblauf / einzahlungP - 1)]
-    ]);
+    function zeichne() {
+        const s = PZE.stand;
+        const einzP = summe("Perspektive", "einzahlung"), zusP = summe("Perspektive", "zuschuss");
+        const einzC = summe("Chance", "einzahlung"), zusC = summe("Chance", "zuschuss");
+        const gesamtP = einzP + zusP, gesamtC = einzC + zusC;
+        const policenwert = s.fondsportfolio + s.sicherungskapital;
+        const steigerung = v => Number.isFinite(v) ? [pct(v), true, null, v] : ["", true];
 
-    document.getElementById("pzeChanceBody").innerHTML = zeilenHtml([
-        ["Vertragsnummer Chance:", PZE.chance.vertrag],
-        ["Fondsportfolio:", eur(PZE.chance.fondsportfolio), false, INFO],
-        ["Sicherungskapital:", eur(PZE.chance.sicherungskapital), false, INFO],
-        ["Policenwert:", eur(policenwert), true],
-        ["Aktueller Stand Garantiekapital:", eur(PZE.chance.garantiekapitalStand), false, INFO],
-        ["Summe Einzahlungen:", eur(einzahlungC)],
-        ["Summe Zuschüsse:", eur(zuschussC)],
-        ["Gesamtsumme:", eur(gesamtC), true],
-        ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(policenwert / gesamtC - 1)],
-        ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(policenwert / einzahlungC - 1)]
-    ]);
+        document.getElementById("pzeStanddatum").textContent = datumAnzeige(s.standdatum);
 
-    const tabelleHtml = zeilen => zeilen.map(z =>
-        "<tr><td>" + z[0] + "</td>" +
-        [1, 2, 3, 4].map(i => "<td style=\"text-align:right\">" + eur(z[i]) + "</td>").join("") + "</tr>").join("");
+        document.getElementById("pzePerspektiveBody").innerHTML = zeilenHtml([
+            ["Vertragsnummer Perspektive:", esc(s.vertragsnummer_perspektive)],
+            ["Garantiekapital zum Ablauf:", eur(s.garantiekapital_ablauf), true, INFO],
+            ["Summe Einzahlungen:", eur(einzP)],
+            ["Summe Zuschüsse:", eur(zusP)],
+            ["Gesamtsumme:", eur(gesamtP), true],
+            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(s.garantiekapital_ablauf / gesamtP - 1)],
+            ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(s.garantiekapital_ablauf / einzP - 1)]
+        ]);
 
-    document.getElementById("pzeMonatBody").innerHTML = tabelleHtml(PZE.monate);
-    document.getElementById("pzeJahrBody").innerHTML = tabelleHtml(PZE.jahre);
-    document.getElementById("pzePrognoseBody").innerHTML = tabelleHtml(PZE.prognose);
+        document.getElementById("pzeChanceBody").innerHTML = zeilenHtml([
+            ["Vertragsnummer Chance:", esc(s.vertragsnummer_chance)],
+            ["Fondsportfolio:", eur(s.fondsportfolio), false, INFO],
+            ["Sicherungskapital:", eur(s.sicherungskapital), false, INFO],
+            ["Policenwert:", eur(policenwert), true],
+            ["Aktueller Stand Garantiekapital:", eur(s.garantiekapital_aktuell), false, INFO],
+            ["Summe Einzahlungen:", eur(einzC)],
+            ["Summe Zuschüsse:", eur(zusC)],
+            ["Gesamtsumme:", eur(gesamtC), true],
+            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(policenwert / gesamtC - 1)],
+            ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(policenwert / einzC - 1)]
+        ]);
+
+        // Aktuelles Jahr: Monatswerte
+        document.getElementById("pzeMonatBody").innerHTML = tabelleHtml(MONATE.map((name, i) => {
+            const f = z => z.jahr === JAHR && z.monat === i + 1;
+            return [name, wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
+                wert(f, "Chance", "einzahlung"), wert(f, "Chance", "zuschuss")];
+        }));
+
+        // Jaehrlich: je Jahr Summe aus Jahreswert und Monatswerten
+        const jahre = [...new Set(PZE.zahlungen.map(z => z.jahr))].sort((a, b) => a - b);
+        document.getElementById("pzeJahrBody").innerHTML = tabelleHtml(jahre.map(j => {
+            const f = z => z.jahr === j;
+            return [j, wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
+                wert(f, "Chance", "einzahlung"), wert(f, "Chance", "zuschuss")];
+        }));
+
+        const pjahre = [...new Set(PZE.prognose.map(p => p.jahr))].sort((a, b) => a - b);
+        const pw = (j, art, feld) => {
+            const p = PZE.prognose.find(x => x.jahr === j && x.art === art);
+            return p ? p[feld] : null;
+        };
+        document.getElementById("pzePrognoseBody").innerHTML = tabelleHtml(pjahre.map(j =>
+            [j, pw(j, "Perspektive", "einzahlung"), pw(j, "Perspektive", "zuschuss"),
+                pw(j, "Chance", "einzahlung"), pw(j, "Chance", "zuschuss")]));
+    }
+
+    // ----- Speicherung (spaeter durch API-Aufrufe ersetzen) -----
+    const speicherung = {
+        async stand(d) { Object.assign(PZE.stand, d); },
+        async zahlung(d, id) {
+            if (id === null) PZE.zahlungen.push({ id: naechsteId++, ...d });
+            else Object.assign(PZE.zahlungen.find(z => z.id === id), d);
+        },
+        async zahlungLoeschen(id) { PZE.zahlungen = PZE.zahlungen.filter(z => z.id !== id); },
+        async prognose(d, id) {
+            if (id === null) PZE.prognose.push({ id: naechsteId++, ...d });
+            else Object.assign(PZE.prognose.find(p => p.id === id), d);
+        },
+        async prognoseLoeschen(id) { PZE.prognose = PZE.prognose.filter(p => p.id !== id); }
+    };
+
+    // ----- Pflegefenster -----
+    const menuPopup = document.getElementById("menuPopup");
+    const dialog = document.getElementById("pzeDialog");
+    const bereichEl = document.getElementById("pzeBereich");
+    const listeEl = document.getElementById("pzeListe");
+    const formEl = document.getElementById("pzeForm");
+    const formTitelEl = document.getElementById("pzeFormTitel");
+    const felderEl = document.getElementById("pzeFelder");
+    const fehlerEl = document.getElementById("pzeFehler");
+    const neuButton = document.getElementById("pzeNeu");
+    const speichernButton = document.getElementById("pzeSpeichern");
+
+    const fmt = (v, n) => v === null || v === undefined ? "" :
+        Number(v).toLocaleString("de-DE", { minimumFractionDigits: n, maximumFractionDigits: n });
+    const monatsText = m => m === null ? "Jahreswert" : MONATE[m - 1];
+
+    const konfig = {
+        stand: {
+            einzeln: true,
+            felder: [
+                { name: "standdatum", label: "Standdatum", typ: "datum", pflicht: true },
+                { name: "vertragsnummer_perspektive", label: "Vertragsnummer Perspektive (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true },
+                { name: "vertragsnummer_chance", label: "Vertragsnummer Chance (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true },
+                { name: "garantiekapital_ablauf", label: "Garantiekapital zum Ablauf (Perspektive, €)", typ: "dezimal", pflicht: true },
+                { name: "fondsportfolio", label: "Fondsportfolio (Chance, €)", typ: "dezimal", pflicht: true },
+                { name: "sicherungskapital", label: "Sicherungskapital (Chance, €)", typ: "dezimal", pflicht: true },
+                { name: "garantiekapital_aktuell", label: "Aktueller Stand Garantiekapital (Chance, €)", typ: "dezimal", pflicht: true }
+            ],
+            formTitel: "Stand ändern",
+            pruefe(d) {
+                if (isNaN(Date.parse(d.standdatum))) return "Bitte ein gültiges Standdatum angeben.";
+                return "";
+            },
+            async speichern(d) { await speicherung.stand(d); }
+        },
+        zahlung: {
+            felder: [
+                { name: "jahr", label: "Jahr", typ: "zahl", pflicht: true, standard: String(JAHR) },
+                { name: "monat", label: "Monat (leer lassen = Jahreswert)", typ: "select",
+                  optionen: [{ wert: "", text: "– Jahreswert –" }, ...MONATE.map((m, i) => ({ wert: String(i + 1), text: m }))] },
+                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true },
+                { name: "einzahlung", label: "Betrag Einzahlung (€)", typ: "dezimal", pflicht: true, standard: "0" },
+                { name: "zuschuss", label: "Betrag Zuschuss (€)", typ: "dezimal", pflicht: true, standard: "0" }
+            ],
+            spalten: ["Jahr", "Monat", "Art", "Einzahlung", "Zuschuss"],
+            gitter: "70px 130px 130px 140px 140px",
+            liste: () => PZE.zahlungen.slice().sort((a, b) =>
+                b.jahr - a.jahr || (b.monat ?? 0) - (a.monat ?? 0) || a.art.localeCompare(b.art, "de")),
+            zeile: d => [String(d.jahr), monatsText(d.monat), d.art, eur(d.einzahlung), eur(d.zuschuss)],
+            pruefe(d, id) {
+                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100) return "Das Jahr muss zwischen 2000 und 2100 liegen.";
+                const gleiche = PZE.zahlungen.filter(z => z.id !== id && z.jahr === d.jahr && z.art === d.art);
+                if (gleiche.some(z => z.monat === d.monat))
+                    return "Für " + d.art + " existiert für " + d.jahr + " und diesen Zeitraum bereits ein Eintrag.";
+                if (d.monat === null && gleiche.some(z => z.monat !== null))
+                    return "Für " + d.art + " " + d.jahr + " existieren bereits Monatswerte. Ein zusätzlicher Jahreswert würde doppelt zählen.";
+                if (d.monat !== null && gleiche.some(z => z.monat === null))
+                    return "Für " + d.art + " " + d.jahr + " existiert bereits ein Jahreswert. Bitte zuerst den Jahreswert löschen.";
+                return "";
+            },
+            async speichern(d, id) { await speicherung.zahlung(d, id); },
+            async loeschen(id) { await speicherung.zahlungLoeschen(id); },
+            loeschHinweis: "Der Eintrag wird endgültig gelöscht."
+        },
+        prognose: {
+            felder: [
+                { name: "jahr", label: "Jahr", typ: "zahl", pflicht: true, standard: String(JAHR) },
+                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true },
+                { name: "einzahlung", label: "Geplante Einzahlung (€)", typ: "dezimal", pflicht: true },
+                { name: "zuschuss", label: "Geplanter Zuschuss (€, optional)", typ: "dezimal", pflicht: false }
+            ],
+            spalten: ["Jahr", "Art", "Einzahlung", "Zuschuss"],
+            gitter: "70px 130px 140px 140px",
+            liste: () => PZE.prognose.slice().sort((a, b) => a.jahr - b.jahr || a.art.localeCompare(b.art, "de")),
+            zeile: d => [String(d.jahr), d.art, eur(d.einzahlung), d.zuschuss === null ? "–" : eur(d.zuschuss)],
+            pruefe(d, id) {
+                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100) return "Das Jahr muss zwischen 2000 und 2100 liegen.";
+                if (PZE.prognose.some(p => p.id !== id && p.jahr === d.jahr && p.art === d.art))
+                    return "Für " + d.art + " existiert für " + d.jahr + " bereits eine Prognose.";
+                return "";
+            },
+            async speichern(d, id) { await speicherung.prognose(d, id); },
+            async loeschen(id) { await speicherung.prognoseLoeschen(id); },
+            loeschHinweis: "Die Prognosezeile wird endgültig gelöscht (z. B. zum Jahreswechsel)."
+        }
+    };
+
+    let aktuell = "stand";
+    let bearbeiteId = null;
+    const feldId = f => "pze_" + f.name;
+
+    function baueFormular() {
+        felderEl.textContent = "";
+        konfig[aktuell].felder.forEach(f => {
+            const block = document.createElement("div");
+            const label = document.createElement("label");
+            label.htmlFor = feldId(f);
+            label.textContent = f.label;
+            let el;
+            if (f.typ === "select") {
+                el = document.createElement("select");
+                f.optionen.forEach(o => el.add(typeof o === "string" ? new Option(o, o) : new Option(o.text, o.wert)));
+            } else {
+                el = document.createElement("input");
+                el.type = f.typ === "datum" ? "date" : "text";
+                if (f.max) el.maxLength = f.max;
+                el.autocomplete = "off";
+            }
+            el.id = feldId(f);
+            block.append(label, el);
+            felderEl.appendChild(block);
+        });
+    }
+
+    function fuelleFormular(d) {
+        const k = konfig[aktuell];
+        if (k.einzeln) d = { ...PZE.stand, id: 1 };
+        k.felder.forEach(f => {
+            const el = document.getElementById(feldId(f));
+            const v = d ? d[f.name] : null;
+            if (f.typ === "select") {
+                const erste = typeof f.optionen[0] === "string" ? f.optionen[0] : f.optionen[0].wert;
+                el.value = v === null || v === undefined ? erste : String(v);
+            } else if (f.typ === "dezimal") {
+                el.value = v === null || v === undefined ? (d || !f.standard ? "" : f.standard) : String(v).replace(".", ",");
+            } else {
+                el.value = v === null || v === undefined ? (d || !f.standard ? "" : f.standard) : String(v);
+            }
+        });
+        fehlerEl.textContent = "";
+        bearbeiteId = d ? d.id : null;
+        formTitelEl.textContent = k.einzeln ? k.formTitel : (d ? "Eintrag ändern" : "Neuen Eintrag anlegen");
+        if (!k.einzeln) zeichneListe();
+    }
+
+    function zeichneListe() {
+        const k = konfig[aktuell];
+        listeEl.textContent = "";
+        listeEl.hidden = !!k.einzeln;
+        if (k.einzeln) return;
+        const eintraege = k.liste();
+        if (!eintraege.length) {
+            const leer = document.createElement("div");
+            leer.className = "pf-leer";
+            leer.textContent = "Noch keine Einträge vorhanden.";
+            listeEl.appendChild(leer);
+            return;
+        }
+        const kopf = document.createElement("div");
+        kopf.className = "pf-zeile pf-kopf";
+        const kopfText = document.createElement("div");
+        kopfText.className = "pf-text pf-spalten";
+        kopfText.style.gridTemplateColumns = k.gitter;
+        k.spalten.forEach(t => {
+            const span = document.createElement("span");
+            span.textContent = t;
+            kopfText.appendChild(span);
+        });
+        const platzhalter = document.createElement("span");
+        platzhalter.style.width = "142px";
+        platzhalter.style.flex = "none";
+        kopf.append(kopfText, platzhalter);
+        listeEl.appendChild(kopf);
+
+        eintraege.forEach(d => {
+            const zeile = document.createElement("div");
+            zeile.className = "pf-zeile" + (d.id === bearbeiteId ? " aktiv" : "");
+            const text = document.createElement("div");
+            text.className = "pf-text pf-spalten";
+            text.style.gridTemplateColumns = k.gitter;
+            const zellen = k.zeile(d);
+            zellen.forEach((z, i) => {
+                const span = document.createElement("span");
+                span.textContent = z;
+                if (i === 0) span.style.fontWeight = "650";
+                text.appendChild(span);
+            });
+
+            const bearbeiten = document.createElement("button");
+            bearbeiten.type = "button";
+            bearbeiten.className = "pf-klein";
+            bearbeiten.textContent = "Ändern";
+            bearbeiten.addEventListener("click", () => fuelleFormular(d));
+
+            const loeschen = document.createElement("button");
+            loeschen.type = "button";
+            loeschen.className = "pf-klein loeschen";
+            loeschen.textContent = "Löschen";
+            loeschen.addEventListener("click", async () => {
+                if (!confirm("„" + zellen.slice(0, 3).join(" ") + "“ wirklich löschen?\n" + k.loeschHinweis)) return;
+                loeschen.disabled = true;
+                try {
+                    await k.loeschen(d.id);
+                    zeichne();
+                    fuelleFormular(null);
+                } catch (err) {
+                    fehlerEl.textContent = err.message || "Der Eintrag konnte nicht gelöscht werden.";
+                    loeschen.disabled = false;
+                }
+            });
+            zeile.append(text, bearbeiten, loeschen);
+            listeEl.appendChild(zeile);
+        });
+    }
+
+    function wechsleBereich(art) {
+        aktuell = art;
+        bereichEl.value = art;
+        neuButton.hidden = !!konfig[art].einzeln;
+        // Liste der Jahres-/Monatswerte bzw. Prognose nur ausserhalb des Bereichs "Stand" zeigen
+        listeEl.hidden = !!konfig[art].einzeln;
+        baueFormular();
+        fuelleFormular(null);
+    }
+
+    function oeffne() {
+        menuPopup.hidden = true;
+        document.getElementById("menuButton").setAttribute("aria-expanded", "false");
+        wechsleBereich(aktuell);
+        dialog.showModal();
+    }
+
+    document.getElementById("pzeMenuButton").addEventListener("click", oeffne);
+    bereichEl.addEventListener("change", () => wechsleBereich(bereichEl.value));
+    neuButton.addEventListener("click", () => fuelleFormular(null));
+    document.getElementById("pzeSchliessen").addEventListener("click", () => dialog.close());
+
+    formEl.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const k = konfig[aktuell];
+        const d = {};
+        speichernButton.disabled = true;
+        fehlerEl.textContent = "";
+        try {
+            for (const f of k.felder) {
+                const v = document.getElementById(feldId(f)).value.trim();
+                if (!v) {
+                    if (f.pflicht) throw new Error("Bitte alle Pflichtfelder ausfüllen.");
+                    d[f.name] = null;
+                    continue;
+                }
+                if (f.typ === "dezimal") {
+                    const norm = v.replace(/\./g, "").replace(",", ".");
+                    if (!/^\d{1,10}(\.\d{1,2})?$/.test(norm))
+                        throw new Error("Bitte einen Betrag mit höchstens 2 Nachkommastellen eingeben (z. B. 1234,56).");
+                    d[f.name] = Number(norm);
+                } else if (f.typ === "zahl") {
+                    if (!/^\d+$/.test(v)) throw new Error("Bitte eine ganze Zahl eingeben.");
+                    d[f.name] = Number(v);
+                } else if (f.name === "monat") {
+                    d[f.name] = Number(v);
+                } else {
+                    d[f.name] = v;
+                }
+            }
+            if (k.felder.some(f => f.name === "monat") && !("monat" in d)) d.monat = null;
+            const fehler = k.pruefe(d, bearbeiteId);
+            if (fehler) throw new Error(fehler);
+
+            await k.speichern(d, bearbeiteId);
+            zeichne();
+            fuelleFormular(null);
+        } catch (err) {
+            fehlerEl.textContent = err.message || "Der Eintrag konnte nicht gespeichert werden.";
+        } finally {
+            speichernButton.disabled = false;
+        }
+    });
+
+    zeichne();
 })();
 </script>
 
