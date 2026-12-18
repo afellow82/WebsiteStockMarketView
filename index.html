@@ -1024,6 +1024,22 @@ table {
     margin-bottom:0;
 }
 
+.gesamtvermoegen-layout {
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:22px;
+    margin-bottom:28px;
+}
+
+.gesamtvermoegen-chart {
+    height:300px;
+    position:relative;
+}
+
+@media (max-width:900px) {
+    .gesamtvermoegen-layout { grid-template-columns:1fr; }
+}
+
 /* Summenkacheln im Tab "Fremdanlagen" groesser darstellen */
 .fremd-kacheln .metric.small {
     font-size:36px;
@@ -2126,12 +2142,17 @@ id="restkaeufeJahrGesamt">
 
 <button class="tab-button"
         data-tab="altersvorsorge">
-    Altersvorsorge
+    Altersvorsorge - ETF
+</button>
+
+<button class="tab-button"
+        data-tab="altersvorsorgePze">
+    Altersvorsorge - PZE
 </button>
 
 <button class="tab-button"
         data-tab="fremdanlagen">
-    Fremdanlagen
+    Gesamtvermögen
 </button>
 
 <button class="tab-button"
@@ -2157,7 +2178,7 @@ id="restkaeufeJahrGesamt">
             <button type="button" class="menu-eintrag menu-abmelden" id="abmeldenButton">Abmelden</button>
             <div class="menu-info">
                 <strong>Stock Market Viewer</strong><br>
-                Version: 3.02 (10.11.2026)<br>
+                Version: 3.05 (18.12.2026)<br>
                 <br>
                 <span id="letzteAktualisierung"></span><br>
                 (automatische Datenaktualisierung alle 5 min)
@@ -2853,9 +2874,86 @@ autocomplete="off">
 </div>
 </div> <!-- Ende Altersvorsorge Tab -->
 
+<!-- Altersvorsorge - PZE -->
+<div class="tab-content" id="altersvorsorgePze">
+
+    <!-- Hardcodierte Daten aus Berechnung.xlsx (Tabelle "PZE"); spaeter Umstellung auf Datenbank -->
+    <div class="pze-stand">Standdatum: <strong id="pzeStanddatum"></strong></div>
+
+    <h1 class="section-title">Perspektive</h1>
+    <table>
+        <tbody id="pzePerspektiveBody"></tbody>
+    </table>
+
+    <h1 class="section-title">Chance</h1>
+    <table>
+        <tbody id="pzeChanceBody"></tbody>
+    </table>
+
+    <h1 class="section-title">Aktuelles Jahr</h1>
+    <table>
+        <thead>
+            <tr>
+                <th>Monat</th>
+                <th>Betrag Einzahlung Perspektive</th>
+                <th>Betrag Zuschuss Perspektive</th>
+                <th>Betrag Einzahlung Chance</th>
+                <th>Betrag Zuschuss Chance</th>
+            </tr>
+        </thead>
+        <tbody id="pzeMonatBody"></tbody>
+    </table>
+
+    <h1 class="section-title">Jährlich</h1>
+    <table>
+        <thead>
+            <tr>
+                <th>Jahr</th>
+                <th>Betrag Einzahlung Perspektive</th>
+                <th>Betrag Zuschuss Perspektive</th>
+                <th>Betrag Einzahlung Chance</th>
+                <th>Betrag Zuschuss Chance</th>
+            </tr>
+        </thead>
+        <tbody id="pzeJahrBody"></tbody>
+    </table>
+
+    <h1 class="section-title">Prognose</h1>
+    <table>
+        <thead>
+            <tr>
+                <th>Jahr</th>
+                <th>Betrag Einzahlung Perspektive</th>
+                <th>Betrag Zuschuss Perspektive</th>
+                <th>Betrag Einzahlung Chance</th>
+                <th>Betrag Zuschuss Chance</th>
+            </tr>
+        </thead>
+        <tbody id="pzePrognoseBody"></tbody>
+    </table>
+
+</div> <!-- Ende Altersvorsorge PZE Tab -->
+
 <!-- Fremdanlagen -->
 
 <div class="tab-content" id="fremdanlagen">
+
+<div class="gesamtvermoegen-layout">
+
+    <div class="card">
+        <div class="label">Gesamtvermögen</div>
+        <div class="metric" id="gesamtvermoegenWert">0,00 €</div>
+    </div>
+
+    <div class="card gesamtvermoegen-chart">
+        <canvas id="gesamtvermoegenChart"></canvas>
+    </div>
+
+</div>
+
+<h1 class="section-title">
+    Fremdanlagen
+</h1>
 
 <div class="prognose-kacheln fremd-kacheln">
 
@@ -3178,6 +3276,60 @@ async function ladeDatenstand() {
     }
 
     return datenstand;
+}
+
+// Kachel "Gesamtvermögen" + Kreisdiagramm (Verteilung auf Besitzer)
+function aktualisiereGesamtvermoegen(){
+
+    const eigen = window.eigenGesamtwert || 0;
+    const fremd = window.fremdSummenProBesitzer || {};
+
+    const eintraege = [["J", eigen]]
+        .concat(Object.entries(fremd))
+        .filter(([, w]) => w > 0);
+
+    const summe = eintraege.reduce((a, [, w]) => a + w, 0);
+
+    const wertEl = document.getElementById("gesamtvermoegenWert");
+    if(wertEl) wertEl.textContent = formatZahl(summe, 2, true) + " €";
+
+    const canvas = document.getElementById("gesamtvermoegenChart");
+    if(!canvas || typeof Chart === "undefined") return;
+
+    if(window.gesamtvermoegenChartInstance){
+        window.gesamtvermoegenChartInstance.destroy();
+    }
+
+    window.gesamtvermoegenChartInstance = new Chart(canvas, {
+        type: "doughnut",
+        data: {
+            labels: eintraege.map(([n]) => n),
+            datasets: [{ data: eintraege.map(([, w]) => w) }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                title: {
+                    display: true,
+                    text: "Verteilung Gesamtvermögen",
+                    font: { size: 16, weight: "700" },
+                    padding: { bottom: 10 }
+                },
+                legend: { display: true, position: "right" },
+                tooltip: {
+                    callbacks: {
+                        label: function(context){
+                            const w = context.raw;
+                            return context.label + ": " +
+                                formatZahl(w, 2, true) + " € (" +
+                                formatZahl(w / summe * 100, 1) + " %)";
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 function formatZahl(value,stellen=3,tausender=false){
@@ -4199,6 +4351,9 @@ tbody.innerHTML = html;
         formatZahl(summeProBesitzer[besitzer] || 0, 2, true) + " €";
 });
 
+window.fremdSummenProBesitzer = Object.assign({}, summeProBesitzer);
+aktualisiereGesamtvermoegen();
+
 
 // Performance Fremdanlagen (analog Tab Performance)
 
@@ -4725,6 +4880,9 @@ document.getElementById("gesamtwert").innerHTML =
 "<strong>"+
 formatZahl(gesamtwert,2,true)+
 " €</strong>";
+
+window.eigenGesamtwert = gesamtwert;
+aktualisiereGesamtvermoegen();
 
 
 
@@ -7598,6 +7756,98 @@ ladeFremdanlagen,
 
 </div>
 
+
+<style>
+.pze-stand { margin-top:20px; padding-left:4px; font-size:16px; }
+.pze-pos { color:#16a34a; }
+.pze-neg { color:#dc2626; }
+</style>
+<script>
+// Tab "Altersvorsorge - PZE": hardcodierte Daten aus Berechnung.xlsx (Tabelle "PZE").
+// Summen und Steigerungen werden wie in Excel berechnet.
+(function () {
+    const PZE = {
+        standdatum: "02.12.2026",
+        perspektive: { vertrag: "AL-1650027333 (6/254706/13890)", garantiekapitalAblauf: 34025.66 },
+        chance: { vertrag: "AL-6005811074", fondsportfolio: 981.12, sicherungskapital: 606.13, garantiekapitalStand: 960 },
+        // Aktuelles Jahr: Monatswerte [Einz. Perspektive, Zuschuss Perspektive, Einz. Chance, Zuschuss Chance]; null = noch nicht erfasst
+        monate: [
+            ["Januar", null], ["Februar", null], ["März", null], ["April", null],
+            ["Mai", null], ["Juni", null], ["Juli", null], ["August", null],
+            ["September", null], ["Oktober", null], ["November", null], ["Dezember", null]
+        ],
+        jahre: [
+            [2019,  800,  160,    0,   0],
+            [2020, 3615,  600,    0,   0],
+            [2021, 4020,  600,    0,   0],
+            [2022, 4020,  600,    0,   0],
+            [2023, 4020,  800,    0,   0],
+            [2024, 4020,  800,    0,   0],
+            [2025, 4020, 1546,    0,   0],
+            [2026, 2560,  962, 1760, 660]
+        ],
+        prognose: [
+            [2026, 2560, null, 1760, null],
+            [2027, 2400, null, 1920, null],
+            [2028, 2400, null, 1920, null]
+        ]
+    };
+
+    const eur = v => v === null || v === undefined
+        ? ""
+        : v.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
+    const pct = v => (v * 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " %";
+    const summe = (zeilen, i) => zeilen.reduce((s, z) => s + (Number(z[i]) || 0), 0);
+
+    const einzahlungP = summe(PZE.jahre, 1), zuschussP = summe(PZE.jahre, 2);
+    const einzahlungC = summe(PZE.jahre, 3), zuschussC = summe(PZE.jahre, 4);
+    const gesamtP = einzahlungP + zuschussP;
+    const gesamtC = einzahlungC + zuschussC;
+    const policenwert = PZE.chance.fondsportfolio + PZE.chance.sicherungskapital;
+
+    const INFO = "Abgelesen in Meine Allianz";
+    const zeilenHtml = zeilen => zeilen.map(([label, wert, fett, info, vorzeichen]) => {
+        const klasse = vorzeichen === undefined ? "" : (vorzeichen > 0 ? " class=\"pze-pos\"" : vorzeichen < 0 ? " class=\"pze-neg\"" : "");
+        const icon = info ? "<span class=\"inv-hint\" tabindex=\"0\" role=\"note\" aria-label=\"" + info + "\">i<span class=\"inv-hint-text\">" + info + "</span></span>" : "";
+        return "<tr><td" + (fett ? " style=\"font-weight:700\"" : "") + ">" + label + "</td>" +
+        "<td" + klasse + " style=\"text-align:right" + (fett ? ";font-weight:700" : "") + "\">" + wert + icon + "</td></tr>";
+    }).join("");
+
+    document.getElementById("pzeStanddatum").textContent = PZE.standdatum;
+    const steigerung = v => [pct(v), true, null, v];
+
+    document.getElementById("pzePerspektiveBody").innerHTML = zeilenHtml([
+        ["Vertragsnummer Perspektive:", PZE.perspektive.vertrag],
+        ["Garantiekapital zum Ablauf:", eur(PZE.perspektive.garantiekapitalAblauf), true, INFO],
+        ["Summe Einzahlungen:", eur(einzahlungP)],
+        ["Summe Zuschüsse:", eur(zuschussP)],
+        ["Gesamtsumme:", eur(gesamtP), true],
+        ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(PZE.perspektive.garantiekapitalAblauf / gesamtP - 1)],
+        ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(PZE.perspektive.garantiekapitalAblauf / einzahlungP - 1)]
+    ]);
+
+    document.getElementById("pzeChanceBody").innerHTML = zeilenHtml([
+        ["Vertragsnummer Chance:", PZE.chance.vertrag],
+        ["Fondsportfolio:", eur(PZE.chance.fondsportfolio), false, INFO],
+        ["Sicherungskapital:", eur(PZE.chance.sicherungskapital), false, INFO],
+        ["Policenwert:", eur(policenwert), true],
+        ["Aktueller Stand Garantiekapital:", eur(PZE.chance.garantiekapitalStand), false, INFO],
+        ["Summe Einzahlungen:", eur(einzahlungC)],
+        ["Summe Zuschüsse:", eur(zuschussC)],
+        ["Gesamtsumme:", eur(gesamtC), true],
+        ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(policenwert / gesamtC - 1)],
+        ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(policenwert / einzahlungC - 1)]
+    ]);
+
+    const tabelleHtml = zeilen => zeilen.map(z =>
+        "<tr><td>" + z[0] + "</td>" +
+        [1, 2, 3, 4].map(i => "<td style=\"text-align:right\">" + eur(z[i]) + "</td>").join("") + "</tr>").join("");
+
+    document.getElementById("pzeMonatBody").innerHTML = tabelleHtml(PZE.monate);
+    document.getElementById("pzeJahrBody").innerHTML = tabelleHtml(PZE.jahre);
+    document.getElementById("pzePrognoseBody").innerHTML = tabelleHtml(PZE.prognose);
+})();
+</script>
 
 </body>
 
