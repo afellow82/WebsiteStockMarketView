@@ -2179,7 +2179,7 @@ id="restkaeufeJahrGesamt">
             <button type="button" class="menu-eintrag menu-abmelden" id="abmeldenButton">Abmelden</button>
             <div class="menu-info">
                 <strong>Stock Market Viewer</strong><br>
-                Version: 3.08 (21.12.2026)<br>
+                Version: 3.09 (21.12.2026)<br>
                 <br>
                 <span id="letzteAktualisierung"></span><br>
                 (automatische Datenaktualisierung alle 5 min)
@@ -8067,9 +8067,9 @@ ladeFremdanlagen,
             einzeln: true,
             felder: [
                 { name: "standdatum", label: "Standdatum", typ: "datum", pflicht: true },
-                { name: "vertragsnummer_perspektive", label: "Vertragsnummer Perspektive (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true },
-                { name: "vertragsnummer_chance", label: "Vertragsnummer Chance (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true },
+                { name: "vertragsnummer_perspektive", label: "Vertragsnummer Perspektive (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true, abstand: true },
                 { name: "garantiekapital_ablauf", label: "Garantiekapital zum Ablauf (Perspektive, €)", typ: "dezimal", pflicht: true },
+                { name: "vertragsnummer_chance", label: "Vertragsnummer Chance (max. 100 Zeichen)", typ: "text", max: 100, pflicht: true, abstand: true },
                 { name: "fondsportfolio", label: "Fondsportfolio (Chance, €)", typ: "dezimal", pflicht: true },
                 { name: "sicherungskapital", label: "Sicherungskapital (Chance, €)", typ: "dezimal", pflicht: true },
                 { name: "garantiekapital_aktuell", label: "Aktueller Stand Garantiekapital (Chance, €)", typ: "dezimal", pflicht: true }
@@ -8159,6 +8159,7 @@ ladeFremdanlagen,
         felderEl.textContent = "";
         konfig[aktuell].felder.forEach(f => {
             const block = document.createElement("div");
+            if (f.abstand) block.style.marginTop = "28px";
             const label = document.createElement("label");
             label.htmlFor = feldId(f);
             label.textContent = f.label;
