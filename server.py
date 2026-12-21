@@ -1817,6 +1817,543 @@ def notiz_loeschen(notiz_id):
         }), 500
 
 
+
+# ============================================
+# Altersvorsorge PZE: gemeinsame Hilfsfunktionen
+# ============================================
+
+PZE_ARTEN = ("Perspektive", "Chance")
+PZE_ADVISORY_LOCK_NAMESPACE = 5263941  # "PZE" als stabiler Lock-Namespace
+
+
+class PZEConflictError(Exception):
+    """Eingabe kollidiert mit einer fachlichen PZE-Regel."""
+
+
+def _pze_betrag(daten, feld, bezeichnung, nullable=False, standard=None):
+    """NUMERIC(12,2) prüfen; fehlende Zahlungsbeträge dürfen 0 sein."""
+    eingabe = daten
+    if feld not in daten and standard is not None:
+        eingabe = {feld: standard}
+    return _smv_decimal(
+        eingabe, feld, bezeichnung, 12, 2, nullable=nullable
+    )
+
+
+def _pze_art_pruefen(daten):
+    art = daten.get("art")
+    if not isinstance(art, str) or art not in PZE_ARTEN:
+        raise ValueError("Die Vertragsart muss 'Perspektive' oder 'Chance' sein.")
+    return art
+
+
+def _pze_stand_json(zeile):
+    if zeile is None:
+        return None
+    return {
+        "standdatum": zeile[0].isoformat(),
+        "vertragsnummer_perspektive": db_text(zeile[1]),
+        "vertragsnummer_chance": db_text(zeile[2]),
+        "garantiekapital_ablauf": float(zeile[3]),
+        "fondsportfolio": float(zeile[4]),
+        "sicherungskapital": float(zeile[5]),
+        "garantiekapital_aktuell": float(zeile[6])
+    }
+
+
+def _pze_zahlung_json(zeile):
+    return {
+        "id": int(zeile[0]),
+        "jahr": int(zeile[1]),
+        "monat": None if zeile[2] is None else int(zeile[2]),
+        "art": db_text(zeile[3]),
+        "einzahlung": float(zeile[4]),
+        "zuschuss": float(zeile[5])
+    }
+
+
+def _pze_prognose_json(zeile):
+    return {
+        "id": int(zeile[0]),
+        "jahr": int(zeile[1]),
+        "art": db_text(zeile[2]),
+        "einzahlung": float(zeile[3]),
+        "zuschuss": None if zeile[4] is None else float(zeile[4])
+    }
+
+
+def _pze_stand_eingabe(daten):
+    daten = daten if isinstance(daten, dict) else _smv_json_objekt()
+    standdatum = _smv_datum(daten, "standdatum", "Standdatum")
+    vertragsnummer_perspektive = _smv_text(
+        daten, "vertragsnummer_perspektive", "Vertragsnummer Perspektive", 100
+    )
+    vertragsnummer_chance = _smv_text(
+        daten, "vertragsnummer_chance", "Vertragsnummer Chance", 100
+    )
+    garantiekapital_ablauf = _pze_betrag(
+        daten, "garantiekapital_ablauf", "Garantiekapital zum Ablauf"
+    )
+    fondsportfolio = _pze_betrag(
+        daten, "fondsportfolio", "Fondsportfolio"
+    )
+    sicherungskapital = _pze_betrag(
+        daten, "sicherungskapital", "Sicherungskapital"
+    )
+    garantiekapital_aktuell = _pze_betrag(
+        daten, "garantiekapital_aktuell", "Aktuelles Garantiekapital"
+    )
+    return (
+        standdatum,
+        vertragsnummer_perspektive,
+        vertragsnummer_chance,
+        garantiekapital_ablauf,
+        fondsportfolio,
+        sicherungskapital,
+        garantiekapital_aktuell
+    )
+
+
+def _pze_zahlung_eingabe(daten):
+    jahr = _smv_int(daten, "jahr", "Jahr", 2000, 2100)
+
+    monat = daten.get("monat")
+    if monat is not None:
+        monat = _smv_int(
+            {"monat": monat}, "monat", "Monat", 1, 12
+        )
+
+    art = _pze_art_pruefen(daten)
+    einzahlung = _pze_betrag(
+        daten, "einzahlung", "Einzahlung", standard=0
+    )
+    zuschuss = _pze_betrag(
+        daten, "zuschuss", "Zuschuss", standard=0
+    )
+    return jahr, monat, art, einzahlung, zuschuss
+
+
+def _pze_prognose_eingabe(daten):
+    # SMALLINT-Grenzen; das Datenmodell definiert hier keine engere
+    # fachliche Jahresbegrenzung als bei pze_zahlung.
+    jahr = _smv_int(daten, "jahr", "Prognosejahr", -32768, 32767)
+    art = _pze_art_pruefen(daten)
+    einzahlung = _pze_betrag(
+        daten, "einzahlung", "Geplante Einzahlung"
+    )
+    zuschuss = _pze_betrag(
+        daten, "zuschuss", "Geplanter Zuschuss", nullable=True
+    )
+    return jahr, art, einzahlung, zuschuss
+
+
+def _pze_zahlung_sperren(cur, schluessel):
+    """Jahr/Vertrag innerhalb der Transaktion gegen parallele Schreibzugriffe sperren."""
+    eindeutige_schluessel = set(schluessel)
+    sortiert = sorted(
+        eindeutige_schluessel,
+        key=lambda item: (
+            item[0],
+            0 if item[1] == "Perspektive" else 1
+        )
+    )
+    for jahr, art in sortiert:
+        art_code = 0 if art == "Perspektive" else 1
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (PZE_ADVISORY_LOCK_NAMESPACE, jahr * 2 + art_code)
+        )
+
+
+def _pze_zahlung_kombination_pruefen(
+    cur, jahr, monat, art, ausschliessen_id=None
+):
+    """Verhindert Jahreswert und Monatswerte für Jahr/Vertrag gleichzeitig."""
+    cur.execute("""
+        SELECT 1
+        FROM public.pze_zahlung
+        WHERE jahr = %s
+          AND art = %s
+          AND (monat IS NULL OR %s IS NULL)
+          AND id IS DISTINCT FROM %s
+        LIMIT 1
+    """, (jahr, art, monat, ausschliessen_id))
+
+    if cur.fetchone() is not None:
+        raise PZEConflictError(
+            f"Für {jahr} ({art}) existiert bereits ein Jahreswert oder "
+            "es sind bereits Monatswerte vorhanden. Jahres- und Monatswerte "
+            "dürfen für dasselbe Jahr und denselben Vertrag nicht gemischt werden."
+        )
+
+
+# ============================================
+# Altersvorsorge PZE: GET (alle Daten)
+# ============================================
+
+@app.route("/api/pze", methods=["GET"])
+def pze_lesen():
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT
+                        standdatum,
+                        vertragsnummer_perspektive,
+                        vertragsnummer_chance,
+                        garantiekapital_ablauf,
+                        fondsportfolio,
+                        sicherungskapital,
+                        garantiekapital_aktuell
+                    FROM public.pze_stand
+                    WHERE id = 1
+                """)
+                stand = _pze_stand_json(cur.fetchone())
+
+                cur.execute("""
+                    SELECT id, jahr, monat, art, einzahlung, zuschuss
+                    FROM public.pze_zahlung
+                    ORDER BY jahr ASC, monat ASC NULLS FIRST, art ASC, id ASC
+                """)
+                zahlungen = [
+                    _pze_zahlung_json(zeile)
+                    for zeile in cur.fetchall()
+                ]
+
+                cur.execute("""
+                    SELECT id, jahr, art, einzahlung, zuschuss
+                    FROM public.pze_prognose
+                    ORDER BY jahr ASC, art ASC, id ASC
+                """)
+                prognose = [
+                    _pze_prognose_json(zeile)
+                    for zeile in cur.fetchall()
+                ]
+
+        response = jsonify({
+            "stand": stand,
+            "zahlungen": zahlungen,
+            "prognose": prognose
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Lesen der PZE-Daten")
+        return jsonify({"fehler": "Datenbankfehler beim Lesen der PZE-Daten."}), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Stand speichern
+# ============================================
+
+@app.route("/api/pze/stand", methods=["PUT"])
+def pze_stand_speichern():
+    try:
+        werte = _pze_stand_eingabe(_smv_json_objekt())
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO public.pze_stand (
+                        id, standdatum, vertragsnummer_perspektive,
+                        vertragsnummer_chance, garantiekapital_ablauf,
+                        fondsportfolio, sicherungskapital,
+                        garantiekapital_aktuell, geaendert_am
+                    )
+                    VALUES (1, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (id) DO UPDATE SET
+                        standdatum = EXCLUDED.standdatum,
+                        vertragsnummer_perspektive =
+                            EXCLUDED.vertragsnummer_perspektive,
+                        vertragsnummer_chance =
+                            EXCLUDED.vertragsnummer_chance,
+                        garantiekapital_ablauf =
+                            EXCLUDED.garantiekapital_ablauf,
+                        fondsportfolio = EXCLUDED.fondsportfolio,
+                        sicherungskapital = EXCLUDED.sicherungskapital,
+                        garantiekapital_aktuell =
+                            EXCLUDED.garantiekapital_aktuell,
+                        geaendert_am = now()
+                    RETURNING
+                        standdatum,
+                        vertragsnummer_perspektive,
+                        vertragsnummer_chance,
+                        garantiekapital_ablauf,
+                        fondsportfolio,
+                        sicherungskapital,
+                        garantiekapital_aktuell
+                """, werte)
+                zeile = cur.fetchone()
+
+        response = jsonify(_pze_stand_json(zeile))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except ValueError as e:
+        return jsonify({"fehler": str(e)}), 400
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Speichern des PZE-Vertragsstands")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Speichern des PZE-Vertragsstands."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Zahlung anlegen
+# ============================================
+
+@app.route("/api/pze/zahlung", methods=["POST"])
+def pze_zahlung_anlegen():
+    try:
+        werte = _pze_zahlung_eingabe(_smv_json_objekt())
+        jahr, monat, art, einzahlung, zuschuss = werte
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                _pze_zahlung_sperren(cur, [(jahr, art)])
+                _pze_zahlung_kombination_pruefen(
+                    cur, jahr, monat, art
+                )
+                cur.execute("""
+                    INSERT INTO public.pze_zahlung
+                        (jahr, monat, art, einzahlung, zuschuss)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id, jahr, monat, art, einzahlung, zuschuss
+                """, werte)
+                zeile = cur.fetchone()
+
+        response = jsonify(_pze_zahlung_json(zeile))
+        response.headers["Cache-Control"] = "no-store"
+        return response, 201
+
+    except ValueError as e:
+        return jsonify({"fehler": str(e)}), 400
+    except PZEConflictError as e:
+        return jsonify({"fehler": str(e)}), 409
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "fehler": "Für dieses Jahr, diesen Monat und diesen Vertrag "
+                      "existiert bereits ein Eintrag."
+        }), 409
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Anlegen einer PZE-Zahlung")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Anlegen der PZE-Zahlung."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Zahlung ändern
+# ============================================
+
+@app.route("/api/pze/zahlung/<int:zahlung_id>", methods=["PUT"])
+def pze_zahlung_aendern(zahlung_id):
+    try:
+        werte = _pze_zahlung_eingabe(_smv_json_objekt())
+        jahr, monat, art, einzahlung, zuschuss = werte
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT jahr, art
+                    FROM public.pze_zahlung
+                    WHERE id = %s
+                    FOR UPDATE
+                """, (zahlung_id,))
+                bisher = cur.fetchone()
+
+                if bisher is None:
+                    return jsonify({
+                        "fehler": "Die PZE-Zahlung wurde nicht gefunden."
+                    }), 404
+
+                _pze_zahlung_sperren(cur, [
+                    (int(bisher[0]), db_text(bisher[1])),
+                    (jahr, art)
+                ])
+                _pze_zahlung_kombination_pruefen(
+                    cur, jahr, monat, art, ausschliessen_id=zahlung_id
+                )
+
+                cur.execute("""
+                    UPDATE public.pze_zahlung
+                    SET jahr = %s,
+                        monat = %s,
+                        art = %s,
+                        einzahlung = %s,
+                        zuschuss = %s
+                    WHERE id = %s
+                    RETURNING id, jahr, monat, art, einzahlung, zuschuss
+                """, (*werte, zahlung_id))
+                zeile = cur.fetchone()
+
+        response = jsonify(_pze_zahlung_json(zeile))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except ValueError as e:
+        return jsonify({"fehler": str(e)}), 400
+    except PZEConflictError as e:
+        return jsonify({"fehler": str(e)}), 409
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "fehler": "Für dieses Jahr, diesen Monat und diesen Vertrag "
+                      "existiert bereits ein Eintrag."
+        }), 409
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Ändern einer PZE-Zahlung")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Ändern der PZE-Zahlung."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Zahlung löschen
+# ============================================
+
+@app.route("/api/pze/zahlung/<int:zahlung_id>", methods=["DELETE"])
+def pze_zahlung_loeschen(zahlung_id):
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    DELETE FROM public.pze_zahlung
+                    WHERE id = %s
+                    RETURNING id
+                """, (zahlung_id,))
+                zeile = cur.fetchone()
+
+                if zeile is None:
+                    return jsonify({
+                        "fehler": "Die PZE-Zahlung wurde nicht gefunden."
+                    }), 404
+
+        response = jsonify({"ok": True, "id": int(zeile[0])})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Löschen einer PZE-Zahlung")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Löschen der PZE-Zahlung."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Prognose anlegen
+# ============================================
+
+@app.route("/api/pze/prognose", methods=["POST"])
+def pze_prognose_anlegen():
+    try:
+        werte = _pze_prognose_eingabe(_smv_json_objekt())
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO public.pze_prognose
+                        (jahr, art, einzahlung, zuschuss)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id, jahr, art, einzahlung, zuschuss
+                """, werte)
+                zeile = cur.fetchone()
+
+        response = jsonify(_pze_prognose_json(zeile))
+        response.headers["Cache-Control"] = "no-store"
+        return response, 201
+
+    except ValueError as e:
+        return jsonify({"fehler": str(e)}), 400
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "fehler": "Für dieses Prognosejahr und diesen Vertrag "
+                      "existiert bereits ein Eintrag."
+        }), 409
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Anlegen einer PZE-Prognose")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Anlegen der PZE-Prognose."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Prognose ändern
+# ============================================
+
+@app.route("/api/pze/prognose/<int:prognose_id>", methods=["PUT"])
+def pze_prognose_aendern(prognose_id):
+    try:
+        werte = _pze_prognose_eingabe(_smv_json_objekt())
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE public.pze_prognose
+                    SET jahr = %s,
+                        art = %s,
+                        einzahlung = %s,
+                        zuschuss = %s
+                    WHERE id = %s
+                    RETURNING id, jahr, art, einzahlung, zuschuss
+                """, (*werte, prognose_id))
+                zeile = cur.fetchone()
+
+                if zeile is None:
+                    return jsonify({
+                        "fehler": "Die PZE-Prognose wurde nicht gefunden."
+                    }), 404
+
+        response = jsonify(_pze_prognose_json(zeile))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except ValueError as e:
+        return jsonify({"fehler": str(e)}), 400
+    except psycopg.errors.UniqueViolation:
+        return jsonify({
+            "fehler": "Für dieses Prognosejahr und diesen Vertrag "
+                      "existiert bereits ein Eintrag."
+        }), 409
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Ändern einer PZE-Prognose")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Ändern der PZE-Prognose."
+        }), 500
+
+
+# ============================================
+# Altersvorsorge PZE: Prognose löschen
+# ============================================
+
+@app.route("/api/pze/prognose/<int:prognose_id>", methods=["DELETE"])
+def pze_prognose_loeschen(prognose_id):
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    DELETE FROM public.pze_prognose
+                    WHERE id = %s
+                    RETURNING id
+                """, (prognose_id,))
+                zeile = cur.fetchone()
+
+                if zeile is None:
+                    return jsonify({
+                        "fehler": "Die PZE-Prognose wurde nicht gefunden."
+                    }), 404
+
+        response = jsonify({"ok": True, "id": int(zeile[0])})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    except psycopg.Error:
+        app.logger.exception("Fehler beim Löschen einer PZE-Prognose")
+        return jsonify({
+            "fehler": "Datenbankfehler beim Löschen der PZE-Prognose."
+        }), 500
+
+
 # ============================================
 # Lokaler Start
 # ============================================

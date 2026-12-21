@@ -2179,7 +2179,7 @@ id="restkaeufeJahrGesamt">
             <button type="button" class="menu-eintrag menu-abmelden" id="abmeldenButton">Abmelden</button>
             <div class="menu-info">
                 <strong>Stock Market Viewer</strong><br>
-                Version: 3.06 (18.12.2026)<br>
+                Version: 3.07 (21.12.2026)<br>
                 <br>
                 <span id="letzteAktualisierung"></span><br>
                 (automatische Datenaktualisierung alle 5 min)
@@ -2238,7 +2238,7 @@ id="restkaeufeJahrGesamt">
   </dialog>
 
 
-  <!-- Pflegefenster PZE (Tab "Altersvorsorge - PZE"): noch ohne Datenbank, Aenderungen gelten bis zum Neuladen. -->
+  <!-- Pflegefenster PZE: Vertragsstand, Zahlungen und Prognose werden direkt in PostgreSQL gepflegt. -->
   <dialog id="pzeDialog" class="av-dialog pf-dialog">
       <h2>PZE pflegen</h2>
       <label for="pzeBereich">Bereich</label>
@@ -2258,7 +2258,6 @@ id="restkaeufeJahrGesamt">
               <button type="button" class="av-abbrechen" id="pzeSchliessen">Schließen</button>
           </div>
       </form>
-      <p style="font-size:12px;color:#64748b;margin:10px 0 0;">Hinweis: Die Daten sind noch nicht an die Datenbank angebunden. Änderungen gelten nur bis zum Neuladen der Seite.</p>
   </dialog>
 
     <!-- Aktuelle Kurse -->
@@ -2901,7 +2900,7 @@ autocomplete="off">
 <!-- Altersvorsorge - PZE -->
 <div class="tab-content" id="altersvorsorgePze">
 
-    <!-- Hardcodierte Daten aus Berechnung.xlsx (Tabelle "PZE"); spaeter Umstellung auf Datenbank -->
+    <!-- PZE-Anzeige: Daten werden aus PostgreSQL über GET /api/pze geladen. -->
     <div class="pze-stand">Standdatum: <strong id="pzeStanddatum"></strong></div>
 
     <h1 class="section-title">Perspektive</h1>
@@ -7787,90 +7786,208 @@ ladeFremdanlagen,
 .pze-neg { color:#dc2626; }
 </style>
 <script>
-// Tab "Altersvorsorge - PZE" inkl. Datenpflege.
-// Die Daten sind noch hartcodiert und folgen bereits dem spaeteren Datenbankmodell
-// (pze_stand, pze_zahlung, pze_prognose; siehe PZE_Datenbankmodell.docx).
-// Aenderungen aus dem Pflegefenster gelten nur im Speicher bis zum Neuladen der Seite.
-// Spaeter: ladePze() per API fuellen und die Funktionen in "speicherung" auf API-Aufrufe umstellen.
+// Tab "Altersvorsorge - PZE" und Datenpflege: PostgreSQL-Anbindung.
 (function () {
+    "use strict";
+
     const JAHR = new Date().getFullYear();
     const ARTEN = ["Perspektive", "Chance"];
     const MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
                     "September", "Oktober", "November", "Dezember"];
     const INFO = "Abgelesen in Meine Allianz";
 
-    // ----- Daten (entspricht den spaeteren Datenbanktabellen) -----
-    const PZE = {
-        stand: {
-            standdatum: "2026-12-02",
-            vertragsnummer_perspektive: "AL-1650027333 (6/254706/13890)",
-            vertragsnummer_chance: "AL-6005811074",
-            garantiekapital_ablauf: 34025.66,
-            fondsportfolio: 981.12,
-            sicherungskapital: 606.13,
-            garantiekapital_aktuell: 960
-        },
-        zahlungen: [],
-        prognose: []
-    };
-    let naechsteId = 1;
-    [
-        [2019,  800,  160,    0,   0],
-        [2020, 3615,  600,    0,   0],
-        [2021, 4020,  600,    0,   0],
-        [2022, 4020,  600,    0,   0],
-        [2023, 4020,  800,    0,   0],
-        [2024, 4020,  800,    0,   0],
-        [2025, 4020, 1546,    0,   0],
-        [2026, 2560,  962, 1760, 660]
-    ].forEach(([jahr, ep, zp, ec, zc]) => {
-        PZE.zahlungen.push({ id: naechsteId++, jahr, monat: null, art: "Perspektive", einzahlung: ep, zuschuss: zp });
-        PZE.zahlungen.push({ id: naechsteId++, jahr, monat: null, art: "Chance", einzahlung: ec, zuschuss: zc });
-    });
-    [
-        [2026, 2560, 1760], [2027, 2400, 1920], [2028, 2400, 1920]
-    ].forEach(([jahr, ep, ec]) => {
-        PZE.prognose.push({ id: naechsteId++, jahr, art: "Perspektive", einzahlung: ep, zuschuss: null });
-        PZE.prognose.push({ id: naechsteId++, jahr, art: "Chance", einzahlung: ec, zuschuss: null });
-    });
+    // Keine PZE-Stammdaten im Frontend: Quelle ist ausschliesslich GET /api/pze.
+    let PZE = { stand: null, zahlungen: [], prognose: [] };
+    let pzeGeladen = false;
+    let ladeVorgang = null;
 
     // ----- Hilfsfunktionen -----
-    const esc = t => String(t ?? "").replace(/[&<>"']/g, z => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[z]));
-    const eur = v => v === null || v === undefined
-        ? ""
-        : v.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
-    const pct = v => (v * 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " %";
-    const datumAnzeige = iso => /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso.slice(8) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4) : iso;
-    const summe = (art, feld) => PZE.zahlungen.filter(z => z.art === art).reduce((s, z) => s + (Number(z[feld]) || 0), 0);
+    const esc = t => String(t ?? "").replace(/[&<>"']/g, z => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[z]));
 
-    // ----- Darstellung im Tab -----
+    const eur = v => v === null || v === undefined || !Number.isFinite(Number(v))
+        ? ""
+        : Number(v).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
+
+    const pct = v => Number(v).toLocaleString("de-DE", {
+        minimumFractionDigits: 2, maximumFractionDigits: 2
+    }) + " %";
+
+    const datumAnzeige = iso => {
+        if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "nicht verfügbar";
+        const [jahr, monat, tag] = iso.split("-");
+        return tag + "." + monat + "." + jahr;
+    };
+
+    const monatsText = m => m === null ? "Jahreswert" : MONATE[m - 1] || "Ungültiger Monat";
+
+    function setTabFehler(text) {
+        document.getElementById("pzeStanddatum").textContent = "nicht verfügbar";
+        document.getElementById("pzePerspektiveBody").innerHTML =
+            `<tr><td colspan="2">${esc(text)}</td></tr>`;
+        document.getElementById("pzeChanceBody").innerHTML =
+            `<tr><td colspan="2">${esc(text)}</td></tr>`;
+        document.getElementById("pzeMonatBody").innerHTML =
+            `<tr><td colspan="5">${esc(text)}</td></tr>`;
+        document.getElementById("pzeJahrBody").innerHTML =
+            `<tr><td colspan="5">${esc(text)}</td></tr>`;
+        document.getElementById("pzePrognoseBody").innerHTML =
+            `<tr><td colspan="5">${esc(text)}</td></tr>`;
+    }
+
+    async function pzeAnfrage(url, methode = "GET", payload = undefined) {
+        const optionen = {
+            method: methode,
+            cache: "no-store",
+            headers: { "Accept": "application/json" }
+        };
+        if (payload !== undefined) {
+            optionen.headers["Content-Type"] = "application/json";
+            optionen.body = JSON.stringify(payload);
+        }
+
+        const antwort = await apiFetch(url, optionen);
+        const ergebnis = await antwort.json().catch(() => null);
+        if (!antwort.ok) {
+            throw new Error(ergebnis?.fehler || "API-Fehler " + antwort.status + ".");
+        }
+        return ergebnis;
+    }
+
+    function pruefePzeAntwort(daten) {
+        if (!daten || typeof daten !== "object" || !daten.stand ||
+            !Array.isArray(daten.zahlungen) || !Array.isArray(daten.prognose)) {
+            throw new Error("Die PZE-API hat keine vollständigen Daten geliefert.");
+        }
+
+        const s = daten.stand;
+        if (typeof s.standdatum !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s.standdatum) ||
+            typeof s.vertragsnummer_perspektive !== "string" ||
+            typeof s.vertragsnummer_chance !== "string" ||
+            [s.garantiekapital_ablauf, s.fondsportfolio, s.sicherungskapital, s.garantiekapital_aktuell]
+                .some(v => !Number.isFinite(Number(v)))) {
+            throw new Error("Der Vertragsstand aus der PZE-API ist ungültig.");
+        }
+
+        const zahlungen = daten.zahlungen.map(z => {
+            if (!z || !Number.isInteger(Number(z.id)) || !Number.isInteger(Number(z.jahr)) ||
+                (z.monat !== null && (!Number.isInteger(Number(z.monat)) || Number(z.monat) < 1 || Number(z.monat) > 12)) ||
+                !ARTEN.includes(z.art) || !Number.isFinite(Number(z.einzahlung)) ||
+                !Number.isFinite(Number(z.zuschuss))) {
+                throw new Error("Mindestens ein Zahlungsdatensatz aus der PZE-API ist ungültig.");
+            }
+            return {
+                id: Number(z.id), jahr: Number(z.jahr),
+                monat: z.monat === null ? null : Number(z.monat),
+                art: z.art, einzahlung: Number(z.einzahlung), zuschuss: Number(z.zuschuss)
+            };
+        });
+
+        const prognose = daten.prognose.map(p => {
+            if (!p || !Number.isInteger(Number(p.id)) || !Number.isInteger(Number(p.jahr)) ||
+                !ARTEN.includes(p.art) || !Number.isFinite(Number(p.einzahlung)) ||
+                (p.zuschuss !== null && !Number.isFinite(Number(p.zuschuss)))) {
+                throw new Error("Mindestens ein Prognosedatensatz aus der PZE-API ist ungültig.");
+            }
+            return {
+                id: Number(p.id), jahr: Number(p.jahr), art: p.art,
+                einzahlung: Number(p.einzahlung),
+                zuschuss: p.zuschuss === null ? null : Number(p.zuschuss)
+            };
+        });
+
+        return {
+            stand: { ...s,
+                garantiekapital_ablauf: Number(s.garantiekapital_ablauf),
+                fondsportfolio: Number(s.fondsportfolio),
+                sicherungskapital: Number(s.sicherungskapital),
+                garantiekapital_aktuell: Number(s.garantiekapital_aktuell)
+            },
+            zahlungen,
+            prognose
+        };
+    }
+
+    async function ladePze() {
+        if (ladeVorgang) return ladeVorgang;
+
+        ladeVorgang = (async () => {
+            try {
+                const daten = await pzeAnfrage("/api/pze");
+                PZE = pruefePzeAntwort(daten);
+                pzeGeladen = true;
+                zeichne();
+                return PZE;
+            } catch (err) {
+                pzeGeladen = false;
+                console.error("PZE-Daten konnten nicht aus PostgreSQL geladen werden:", err);
+                setTabFehler("PZE-Daten konnten nicht aus PostgreSQL geladen werden.");
+                throw err;
+            } finally {
+                ladeVorgang = null;
+            }
+        })();
+
+        return ladeVorgang;
+    }
+
+    function summe(art, feld) {
+        return PZE.zahlungen
+            .filter(z => z.art === art)
+            .reduce((s, z) => s + (Number(z[feld]) || 0), 0);
+    }
+
+    function wert(filter, art, feld) {
+        const treffer = PZE.zahlungen.filter(z => z.art === art && filter(z));
+        return treffer.length
+            ? treffer.reduce((s, z) => s + (Number(z[feld]) || 0), 0)
+            : null;
+    }
+
+    function steigerung(vergleichswert, basiswert) {
+        if (!Number.isFinite(vergleichswert) || !Number.isFinite(basiswert) || basiswert === 0) return null;
+        return vergleichswert / basiswert - 1;
+    }
+
     function zeilenHtml(zeilen) {
-        return zeilen.map(([label, wert, fett, info, vorzeichen]) => {
-            const klasse = vorzeichen === undefined ? "" : (vorzeichen > 0 ? " class=\"pze-pos\"" : vorzeichen < 0 ? " class=\"pze-neg\"" : "");
-            const icon = info ? "<span class=\"inv-hint\" tabindex=\"0\" role=\"note\" aria-label=\"" + info + "\">i<span class=\"inv-hint-text\">" + info + "</span></span>" : "";
-            return "<tr><td" + (fett ? " style=\"font-weight:700\"" : "") + ">" + label + "</td>" +
-                "<td" + klasse + " style=\"text-align:right" + (fett ? ";font-weight:700" : "") + "\">" + wert + icon + "</td></tr>";
+        return zeilen.map(([label, wertText, fett, info, vorzeichen]) => {
+            const klasse = vorzeichen === undefined ? "" :
+                (vorzeichen > 0 ? " class=\"pze-pos\"" : vorzeichen < 0 ? " class=\"pze-neg\"" : "");
+            const icon = info
+                ? `<span class="inv-hint" tabindex="0" role="note" aria-label="${esc(info)}">i<span class="inv-hint-text">${esc(info)}</span></span>`
+                : "";
+            return `<tr><td${fett ? ' style="font-weight:700"' : ""}>${esc(label)}</td>` +
+                `<td${klasse} style="text-align:right${fett ? ";font-weight:700" : ""}">${wertText ?? ""}${icon}</td></tr>`;
         }).join("");
     }
 
-    // Summe je Jahr bzw. Monat und Art; null, wenn keine Zeile vorhanden ist.
-    function wert(filter, art, feld) {
-        const treffer = PZE.zahlungen.filter(z => z.art === art && filter(z));
-        return treffer.length ? treffer.reduce((s, z) => s + (Number(z[feld]) || 0), 0) : null;
-    }
-
     function tabelleHtml(zeilen) {
-        return zeilen.map(z => "<tr><td>" + z[0] + "</td>" +
-            z.slice(1).map(v => "<td style=\"text-align:right\">" + eur(v) + "</td>").join("") + "</tr>").join("");
+        if (!zeilen.length) return '<tr><td colspan="5">Keine Einträge vorhanden.</td></tr>';
+        return zeilen.map(z => "<tr><td>" + esc(z[0]) + "</td>" +
+            z.slice(1).map(v => '<td style="text-align:right">' + (v === null || v === undefined ? "" : eur(v)) + "</td>").join("") +
+            "</tr>").join("");
     }
 
+    // ----- Darstellung im Tab -----
     function zeichne() {
+        if (!PZE.stand) {
+            setTabFehler("PZE-Daten werden geladen …");
+            return;
+        }
+
         const s = PZE.stand;
-        const einzP = summe("Perspektive", "einzahlung"), zusP = summe("Perspektive", "zuschuss");
-        const einzC = summe("Chance", "einzahlung"), zusC = summe("Chance", "zuschuss");
-        const gesamtP = einzP + zusP, gesamtC = einzC + zusC;
+        const einzP = summe("Perspektive", "einzahlung");
+        const zusP = summe("Perspektive", "zuschuss");
+        const einzC = summe("Chance", "einzahlung");
+        const zusC = summe("Chance", "zuschuss");
+        const gesamtP = einzP + zusP;
+        const gesamtC = einzC + zusC;
         const policenwert = s.fondsportfolio + s.sicherungskapital;
-        const steigerung = v => Number.isFinite(v) ? [pct(v), true, null, v] : ["", true];
+
+        const prozentZeile = v => v === null
+            ? ["–", true, null, 0]
+            : [pct(v), true, null, v];
 
         document.getElementById("pzeStanddatum").textContent = datumAnzeige(s.standdatum);
 
@@ -7880,8 +7997,8 @@ ladeFremdanlagen,
             ["Summe Einzahlungen:", eur(einzP)],
             ["Summe Zuschüsse:", eur(zusP)],
             ["Gesamtsumme:", eur(gesamtP), true],
-            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(s.garantiekapital_ablauf / gesamtP - 1)],
-            ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(s.garantiekapital_ablauf / einzP - 1)]
+            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...prozentZeile(steigerung(s.garantiekapital_ablauf, gesamtP))],
+            ["Steigerung mit Berücksichtigung Zuschüsse:", ...prozentZeile(steigerung(s.garantiekapital_ablauf, einzP))]
         ]);
 
         document.getElementById("pzeChanceBody").innerHTML = zeilenHtml([
@@ -7893,51 +8010,44 @@ ladeFremdanlagen,
             ["Summe Einzahlungen:", eur(einzC)],
             ["Summe Zuschüsse:", eur(zusC)],
             ["Gesamtsumme:", eur(gesamtC), true],
-            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...steigerung(policenwert / gesamtC - 1)],
-            ["Steigerung mit Berücksichtigung Zuschüsse:", ...steigerung(policenwert / einzC - 1)]
+            ["Steigerung ohne Berücksichtigung Zuschüsse:", ...prozentZeile(steigerung(policenwert, gesamtC))],
+            ["Steigerung mit Berücksichtigung Zuschüsse:", ...prozentZeile(steigerung(policenwert, einzC))]
         ]);
 
-        // Aktuelles Jahr: Monatswerte
+        // Aktuelles Jahr: ausschliesslich Monatswerte (monat 1 bis 12).
         document.getElementById("pzeMonatBody").innerHTML = tabelleHtml(MONATE.map((name, i) => {
-            const f = z => z.jahr === JAHR && z.monat === i + 1;
-            return [name, wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
+            const monat = i + 1;
+            const f = z => z.jahr === JAHR && z.monat === monat;
+            return [name,
+                wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
                 wert(f, "Chance", "einzahlung"), wert(f, "Chance", "zuschuss")];
         }));
 
-        // Jaehrlich: je Jahr Summe aus Jahreswert und Monatswerten
-        const jahre = [...new Set(PZE.zahlungen.map(z => z.jahr))].sort((a, b) => a - b);
+        // Jährlich: ausschliesslich Jahreswerte (monat IS NULL), keine Monatswerte summieren.
+        const jahre = [...new Set(PZE.zahlungen.filter(z => z.monat === null).map(z => z.jahr))]
+            .sort((a, b) => a - b);
         document.getElementById("pzeJahrBody").innerHTML = tabelleHtml(jahre.map(j => {
-            const f = z => z.jahr === j;
-            return [j, wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
+            const f = z => z.jahr === j && z.monat === null;
+            return [j,
+                wert(f, "Perspektive", "einzahlung"), wert(f, "Perspektive", "zuschuss"),
                 wert(f, "Chance", "einzahlung"), wert(f, "Chance", "zuschuss")];
         }));
 
-        const pjahre = [...new Set(PZE.prognose.map(p => p.jahr))].sort((a, b) => a - b);
-        const pw = (j, art, feld) => {
-            const p = PZE.prognose.find(x => x.jahr === j && x.art === art);
-            return p ? p[feld] : null;
+        const prognoseJahre = [...new Set(PZE.prognose.map(p => p.jahr))].sort((a, b) => a - b);
+        const prognoseWert = (jahr, art, feld) => {
+            const eintrag = PZE.prognose.find(p => p.jahr === jahr && p.art === art);
+            return eintrag ? eintrag[feld] : null;
         };
-        document.getElementById("pzePrognoseBody").innerHTML = tabelleHtml(pjahre.map(j =>
-            [j, pw(j, "Perspektive", "einzahlung"), pw(j, "Perspektive", "zuschuss"),
-                pw(j, "Chance", "einzahlung"), pw(j, "Chance", "zuschuss")]));
+        document.getElementById("pzePrognoseBody").innerHTML = tabelleHtml(prognoseJahre.map(j => [
+            j,
+            prognoseWert(j, "Perspektive", "einzahlung"),
+            prognoseWert(j, "Perspektive", "zuschuss"),
+            prognoseWert(j, "Chance", "einzahlung"),
+            prognoseWert(j, "Chance", "zuschuss")
+        ]));
     }
 
-    // ----- Speicherung (spaeter durch API-Aufrufe ersetzen) -----
-    const speicherung = {
-        async stand(d) { Object.assign(PZE.stand, d); },
-        async zahlung(d, id) {
-            if (id === null) PZE.zahlungen.push({ id: naechsteId++, ...d });
-            else Object.assign(PZE.zahlungen.find(z => z.id === id), d);
-        },
-        async zahlungLoeschen(id) { PZE.zahlungen = PZE.zahlungen.filter(z => z.id !== id); },
-        async prognose(d, id) {
-            if (id === null) PZE.prognose.push({ id: naechsteId++, ...d });
-            else Object.assign(PZE.prognose.find(p => p.id === id), d);
-        },
-        async prognoseLoeschen(id) { PZE.prognose = PZE.prognose.filter(p => p.id !== id); }
-    };
-
-    // ----- Pflegefenster -----
+    // ----- Datenpflege: alle Schreibvorgänge gehen direkt an die API -----
     const menuPopup = document.getElementById("menuPopup");
     const dialog = document.getElementById("pzeDialog");
     const bereichEl = document.getElementById("pzeBereich");
@@ -7951,7 +8061,6 @@ ladeFremdanlagen,
 
     const fmt = (v, n) => v === null || v === undefined ? "" :
         Number(v).toLocaleString("de-DE", { minimumFractionDigits: n, maximumFractionDigits: n });
-    const monatsText = m => m === null ? "Jahreswert" : MONATE[m - 1];
 
     const konfig = {
         stand: {
@@ -7967,17 +8076,23 @@ ladeFremdanlagen,
             ],
             formTitel: "Stand ändern",
             pruefe(d) {
-                if (isNaN(Date.parse(d.standdatum))) return "Bitte ein gültiges Standdatum angeben.";
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(d.standdatum || "")) return "Bitte ein gültiges Standdatum angeben.";
+                const [j, m, t] = d.standdatum.split("-").map(Number);
+                const datum = new Date(Date.UTC(j, m - 1, t));
+                if (datum.getUTCFullYear() !== j || datum.getUTCMonth() !== m - 1 || datum.getUTCDate() !== t)
+                    return "Bitte ein gültiges Kalenderdatum angeben.";
                 return "";
             },
-            async speichern(d) { await speicherung.stand(d); }
+            async speichern(d) {
+                await pzeAnfrage("/api/pze/stand", "PUT", d);
+            }
         },
         zahlung: {
             felder: [
                 { name: "jahr", label: "Jahr", typ: "zahl", pflicht: true, standard: String(JAHR) },
                 { name: "monat", label: "Monat (leer lassen = Jahreswert)", typ: "select",
                   optionen: [{ wert: "", text: "– Jahreswert –" }, ...MONATE.map((m, i) => ({ wert: String(i + 1), text: m }))] },
-                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true },
+                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true, standard: "Perspektive" },
                 { name: "einzahlung", label: "Betrag Einzahlung (€)", typ: "dezimal", pflicht: true, standard: "0" },
                 { name: "zuschuss", label: "Betrag Zuschuss (€)", typ: "dezimal", pflicht: true, standard: "0" }
             ],
@@ -7987,24 +8102,30 @@ ladeFremdanlagen,
                 b.jahr - a.jahr || (b.monat ?? 0) - (a.monat ?? 0) || a.art.localeCompare(b.art, "de")),
             zeile: d => [String(d.jahr), monatsText(d.monat), d.art, eur(d.einzahlung), eur(d.zuschuss)],
             pruefe(d, id) {
-                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100) return "Das Jahr muss zwischen 2000 und 2100 liegen.";
+                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100)
+                    return "Das Jahr muss zwischen 2000 und 2100 liegen.";
                 const gleiche = PZE.zahlungen.filter(z => z.id !== id && z.jahr === d.jahr && z.art === d.art);
                 if (gleiche.some(z => z.monat === d.monat))
                     return "Für " + d.art + " existiert für " + d.jahr + " und diesen Zeitraum bereits ein Eintrag.";
-                if (d.monat === null && gleiche.some(z => z.monat !== null))
-                    return "Für " + d.art + " " + d.jahr + " existieren bereits Monatswerte. Ein zusätzlicher Jahreswert würde doppelt zählen.";
+                if (d.monat === null && gleiche.length)
+                    return "Für " + d.art + " " + d.jahr + " existieren bereits Monats- oder Jahreswerte. Jahres- und Monatswerte dürfen nicht gemischt werden.";
                 if (d.monat !== null && gleiche.some(z => z.monat === null))
                     return "Für " + d.art + " " + d.jahr + " existiert bereits ein Jahreswert. Bitte zuerst den Jahreswert löschen.";
                 return "";
             },
-            async speichern(d, id) { await speicherung.zahlung(d, id); },
-            async loeschen(id) { await speicherung.zahlungLoeschen(id); },
+            async speichern(d, id) {
+                const url = id === null ? "/api/pze/zahlung" : "/api/pze/zahlung/" + encodeURIComponent(id);
+                await pzeAnfrage(url, id === null ? "POST" : "PUT", d);
+            },
+            async loeschen(id) {
+                await pzeAnfrage("/api/pze/zahlung/" + encodeURIComponent(id), "DELETE");
+            },
             loeschHinweis: "Der Eintrag wird endgültig gelöscht."
         },
         prognose: {
             felder: [
                 { name: "jahr", label: "Jahr", typ: "zahl", pflicht: true, standard: String(JAHR) },
-                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true },
+                { name: "art", label: "Art", typ: "select", optionen: ARTEN, pflicht: true, standard: "Perspektive" },
                 { name: "einzahlung", label: "Geplante Einzahlung (€)", typ: "dezimal", pflicht: true },
                 { name: "zuschuss", label: "Geplanter Zuschuss (€, optional)", typ: "dezimal", pflicht: false }
             ],
@@ -8013,13 +8134,19 @@ ladeFremdanlagen,
             liste: () => PZE.prognose.slice().sort((a, b) => a.jahr - b.jahr || a.art.localeCompare(b.art, "de")),
             zeile: d => [String(d.jahr), d.art, eur(d.einzahlung), d.zuschuss === null ? "–" : eur(d.zuschuss)],
             pruefe(d, id) {
-                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100) return "Das Jahr muss zwischen 2000 und 2100 liegen.";
+                if (!Number.isInteger(d.jahr) || d.jahr < 2000 || d.jahr > 2100)
+                    return "Das Jahr muss zwischen 2000 und 2100 liegen.";
                 if (PZE.prognose.some(p => p.id !== id && p.jahr === d.jahr && p.art === d.art))
                     return "Für " + d.art + " existiert für " + d.jahr + " bereits eine Prognose.";
                 return "";
             },
-            async speichern(d, id) { await speicherung.prognose(d, id); },
-            async loeschen(id) { await speicherung.prognoseLoeschen(id); },
+            async speichern(d, id) {
+                const url = id === null ? "/api/pze/prognose" : "/api/pze/prognose/" + encodeURIComponent(id);
+                await pzeAnfrage(url, id === null ? "POST" : "PUT", d);
+            },
+            async loeschen(id) {
+                await pzeAnfrage("/api/pze/prognose/" + encodeURIComponent(id), "DELETE");
+            },
             loeschHinweis: "Die Prognosezeile wird endgültig gelöscht (z. B. zum Jahreswechsel)."
         }
     };
@@ -8053,22 +8180,28 @@ ladeFremdanlagen,
 
     function fuelleFormular(d) {
         const k = konfig[aktuell];
-        if (k.einzeln) d = { ...PZE.stand, id: 1 };
+        if (k.einzeln) d = PZE.stand ? { ...PZE.stand, id: 1 } : null;
         k.felder.forEach(f => {
             const el = document.getElementById(feldId(f));
             const v = d ? d[f.name] : null;
             if (f.typ === "select") {
-                const erste = typeof f.optionen[0] === "string" ? f.optionen[0] : f.optionen[0].wert;
-                el.value = v === null || v === undefined ? erste : String(v);
+                const ersterWert = typeof f.optionen[0] === "string" ? f.optionen[0] : f.optionen[0].wert;
+                const standard = f.standard !== undefined ? f.standard : ersterWert;
+                el.value = v === null || v === undefined ? String(standard) : String(v);
             } else if (f.typ === "dezimal") {
-                el.value = v === null || v === undefined ? (d || !f.standard ? "" : f.standard) : String(v).replace(".", ",");
+                el.value = v === null || v === undefined
+                    ? (d || f.standard === undefined ? "" : f.standard)
+                    : String(v).replace(".", ",");
             } else {
-                el.value = v === null || v === undefined ? (d || !f.standard ? "" : f.standard) : String(v);
+                el.value = v === null || v === undefined
+                    ? (d || f.standard === undefined ? "" : f.standard)
+                    : String(v);
             }
         });
         fehlerEl.textContent = "";
         bearbeiteId = d ? d.id : null;
         formTitelEl.textContent = k.einzeln ? k.formTitel : (d ? "Eintrag ändern" : "Neuen Eintrag anlegen");
+        speichernButton.disabled = !pzeGeladen;
         if (!k.einzeln) zeichneListe();
     }
 
@@ -8077,6 +8210,7 @@ ladeFremdanlagen,
         listeEl.textContent = "";
         listeEl.hidden = !!k.einzeln;
         if (k.einzeln) return;
+
         const eintraege = k.liste();
         if (!eintraege.length) {
             const leer = document.createElement("div");
@@ -8085,6 +8219,7 @@ ladeFremdanlagen,
             listeEl.appendChild(leer);
             return;
         }
+
         const kopf = document.createElement("div");
         kopf.className = "pf-zeile pf-kopf";
         const kopfText = document.createElement("div");
@@ -8128,15 +8263,17 @@ ladeFremdanlagen,
             loeschen.addEventListener("click", async () => {
                 if (!confirm("„" + zellen.slice(0, 3).join(" ") + "“ wirklich löschen?\n" + k.loeschHinweis)) return;
                 loeschen.disabled = true;
+                fehlerEl.textContent = "";
                 try {
                     await k.loeschen(d.id);
-                    zeichne();
+                    await ladePze();
                     fuelleFormular(null);
                 } catch (err) {
                     fehlerEl.textContent = err.message || "Der Eintrag konnte nicht gelöscht werden.";
                     loeschen.disabled = false;
                 }
             });
+
             zeile.append(text, bearbeiten, loeschen);
             listeEl.appendChild(zeile);
         });
@@ -8146,17 +8283,24 @@ ladeFremdanlagen,
         aktuell = art;
         bereichEl.value = art;
         neuButton.hidden = !!konfig[art].einzeln;
-        // Liste der Jahres-/Monatswerte bzw. Prognose nur ausserhalb des Bereichs "Stand" zeigen
         listeEl.hidden = !!konfig[art].einzeln;
         baueFormular();
         fuelleFormular(null);
     }
 
-    function oeffne() {
+    async function oeffne() {
         menuPopup.hidden = true;
         document.getElementById("menuButton").setAttribute("aria-expanded", "false");
-        wechsleBereich(aktuell);
         dialog.showModal();
+        listeEl.textContent = "PZE-Daten werden aus PostgreSQL geladen …";
+        fehlerEl.textContent = "";
+        speichernButton.disabled = true;
+        try {
+            await ladePze();
+            wechsleBereich(aktuell);
+        } catch (err) {
+            fehlerEl.textContent = err.message || "PZE-Daten konnten nicht geladen werden.";
+        }
     }
 
     document.getElementById("pzeMenuButton").addEventListener("click", oeffne);
@@ -8164,12 +8308,18 @@ ladeFremdanlagen,
     neuButton.addEventListener("click", () => fuelleFormular(null));
     document.getElementById("pzeSchliessen").addEventListener("click", () => dialog.close());
 
-    formEl.addEventListener("submit", async (e) => {
+    formEl.addEventListener("submit", async e => {
         e.preventDefault();
+        if (!pzeGeladen) {
+            fehlerEl.textContent = "PZE-Daten sind nicht geladen. Bitte das Fenster schließen und erneut öffnen.";
+            return;
+        }
+
         const k = konfig[aktuell];
         const d = {};
         speichernButton.disabled = true;
         fehlerEl.textContent = "";
+
         try {
             for (const f of k.felder) {
                 const v = document.getElementById(feldId(f)).value.trim();
@@ -8178,10 +8328,11 @@ ladeFremdanlagen,
                     d[f.name] = null;
                     continue;
                 }
+
                 if (f.typ === "dezimal") {
                     const norm = v.replace(/\./g, "").replace(",", ".");
                     if (!/^\d{1,10}(\.\d{1,2})?$/.test(norm))
-                        throw new Error("Bitte einen Betrag mit höchstens 2 Nachkommastellen eingeben (z. B. 1234,56).");
+                        throw new Error("Bitte einen Betrag mit höchstens 2 Nachkommastellen eingeben (z. B. 1234,56)." );
                     d[f.name] = Number(norm);
                 } else if (f.typ === "zahl") {
                     if (!/^\d+$/.test(v)) throw new Error("Bitte eine ganze Zahl eingeben.");
@@ -8192,21 +8343,33 @@ ladeFremdanlagen,
                     d[f.name] = v;
                 }
             }
-            if (k.felder.some(f => f.name === "monat") && !("monat" in d)) d.monat = null;
+
+            if (aktuell === "zahlung" && !document.getElementById(feldId({ name: "monat" })).value) {
+                d.monat = null;
+            }
+
             const fehler = k.pruefe(d, bearbeiteId);
             if (fehler) throw new Error(fehler);
 
             await k.speichern(d, bearbeiteId);
-            zeichne();
+            await ladePze();
             fuelleFormular(null);
         } catch (err) {
+            console.error("PZE-Eintrag konnte nicht gespeichert werden:", err);
             fehlerEl.textContent = err.message || "Der Eintrag konnte nicht gespeichert werden.";
         } finally {
-            speichernButton.disabled = false;
+            speichernButton.disabled = !pzeGeladen;
         }
     });
 
-    zeichne();
+    // PZE-Werte beim Laden der Webseite und erneut beim Öffnen des Tabs aktualisieren.
+    void ladePze().catch(() => {});
+    const pzeTabButton = document.querySelector('.tab-button[data-tab="altersvorsorgePze"]');
+    if (pzeTabButton) {
+        pzeTabButton.addEventListener("click", () => {
+            void ladePze().catch(() => {});
+        });
+    }
 })();
 </script>
 
