@@ -2179,7 +2179,7 @@ id="restkaeufeJahrGesamt">
             <button type="button" class="menu-eintrag menu-abmelden" id="abmeldenButton">Abmelden</button>
             <div class="menu-info">
                 <strong>Stock Market Viewer</strong><br>
-                Version: 3.07 (21.12.2026)<br>
+                Version: 3.08 (21.12.2026)<br>
                 <br>
                 <span id="letzteAktualisierung"></span><br>
                 (automatische Datenaktualisierung alle 5 min)
@@ -7810,7 +7810,7 @@ ladeFremdanlagen,
         ? ""
         : Number(v).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
 
-    const pct = v => Number(v).toLocaleString("de-DE", {
+    const pct = v => (Number(v) * 100).toLocaleString("de-DE", {
         minimumFractionDigits: 2, maximumFractionDigits: 2
     }) + " %";
 
